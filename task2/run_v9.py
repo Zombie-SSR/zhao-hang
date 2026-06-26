@@ -1,0 +1,955 @@
+# -*- coding: utf-8 -*-
+import json
+import math
+import os
+import re
+import sys
+import urllib.request
+
+
+DB_HOST = os.getenv("TASK2_DB_HOST", "")
+DB_PORT = int(os.getenv("TASK2_DB_PORT") or "3306")
+DB_USER = os.getenv("TASK2_DB_USER", "test_user")
+DB_PASSWORD = os.getenv("TASK2_DB_PASSWORD", "")
+DB_NAME = os.getenv("TASK2_DB_NAME", "cmb_contest")
+BASE_TABLE = os.getenv("TASK2_BASE_TABLE") or "train_base_table"
+ACTION_TABLE = os.getenv("TASK2_ACTION_TABLE") or "train_action_table"
+
+ONE_API_URL = os.getenv("ONE_API_URL", "https://one-api-other.nowcoder.com/v1/chat/completions")
+ONE_API_KEY = os.getenv("ONE_API_KEY", "")
+ONE_API_MODEL = os.getenv("ONE_API_MODEL", "qwen3.6-flash")
+ENABLE_LLM = os.getenv("TASK2_ENABLE_LLM", "0") == "1"
+ENABLE_LLM_PARSE = os.getenv("TASK2_ENABLE_LLM_PARSE", "1") == "1"
+
+SESSION_VIEWS = {}
+LAST_USER_ID = None
+STATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "task2_session_state.json")
+
+CURRENT_YEAR = 2025
+CURRENT_MONTH = 3
+DEFAULT_INFLATION = 0.02
+DEFAULT_RETURN = 0.02
+DEFAULT_LIFE_EXPECTANCY = 80
+
+PRODUCTS = [
+    {"name": "现金理财", "risk": 1, "ret": 0.015},
+    {"name": "定期存款", "risk": 1, "ret": 0.020},
+    {"name": "短债类产品", "risk": 2, "ret": 0.024},
+    {"name": "固收+产品", "risk": 3, "ret": 0.0425},
+    {"name": "权益类产品", "risk": 4, "ret": 0.060},
+    {"name": "年金险", "risk": 1, "ret": 0.025},
+]
+
+
+def safe_table(name):
+    name = str(name or "").strip().strip("`")
+    if not re.fullmatch(r"[A-Za-z0-9_]+", name):
+        raise ValueError("bad table name")
+    return f"`{name}`"
+
+
+BASE = safe_table(BASE_TABLE)
+ACTION = safe_table(ACTION_TABLE)
+
+
+def db_conn():
+    import pymysql
+
+    return pymysql.connect(
+        host=DB_HOST,
+        port=DB_PORT,
+        user=DB_USER,
+        password=DB_PASSWORD,
+        database=DB_NAME,
+        charset="utf8mb4",
+        cursorclass=pymysql.cursors.DictCursor,
+        connect_timeout=3,
+        read_timeout=8,
+        write_timeout=8,
+    )
+
+
+def query_one(sql, params=()):
+    c = db_conn()
+    try:
+        with c.cursor() as cur:
+            cur.execute(sql, params)
+            return cur.fetchone()
+    finally:
+        c.close()
+
+
+def scalar(sql, params=()):
+    row = query_one(sql, params)
+    if not row:
+        return None
+    return next(iter(row.values()))
+
+
+def load_session_state():
+    global SESSION_VIEWS, LAST_USER_ID
+    try:
+        with open(STATE_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data.get("views"), dict):
+            SESSION_VIEWS = data["views"]
+        last_user = data.get("last_user_id")
+        if isinstance(last_user, str) and re.fullmatch(r"V\d{6}", last_user, re.I):
+            LAST_USER_ID = last_user.upper()
+    except Exception:
+        pass
+
+
+def save_session_state():
+    data = {"views": SESSION_VIEWS, "last_user_id": LAST_USER_ID}
+    try:
+        with open(STATE_PATH, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
+    except Exception:
+        pass
+
+
+def call_one_api(prompt, max_tokens=240):
+    if not (ENABLE_LLM or ENABLE_LLM_PARSE) or not ONE_API_KEY:
+        return None
+    system_prompt = (
+        "你是银行养老规划Agent的内部解析器。严格遵循用户要求输出，不要输出推理过程或多余解释。"
+        "背景假设：当前日期2025-03-31，所有客户当天生日；"
+        "未来通胀率年化2%，按月调整；默认投资回报率年化2%，按月复利；"
+        "默认预期寿命80岁；退休身份默认干部，并按照现行延迟退休政策退休；"
+        "不考虑退休后养老金调整；收益率分布偏度为0。"
+    )
+    payload = {
+        "model": ONE_API_MODEL,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": prompt},
+        ],
+        "temperature": 0.1,
+        "max_tokens": max_tokens,
+    }
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        ONE_API_URL,
+        data=data,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {ONE_API_KEY}",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        return body["choices"][0]["message"]["content"].strip()
+    except Exception:
+        return None
+
+
+def llm_parse_question(q):
+    if not ENABLE_LLM_PARSE:
+        return None
+    prompt = (
+        "你是养老规划Agent的问题解析器，只输出JSON，不要解释，不要计算答案。"
+        "从问题中抽取字段："
+        "intent,user_id,is_hypothesis,need_detail,field,life_expectancy,"
+        "inflation_rate,inflation_after_years,allocation_preference,goal,product,action_type。"
+        "intent只能取：age,field,behavior_preference,behavior_count,retirement_time,"
+        "retirement_age,retirement_expense,required_saving,available_saving,"
+        "goal_adjustment,max_return_allocation,min_risk_allocation,report,kyc,"
+        "readiness,risk_analysis,longevity_product,unknown。"
+        "field可取：Gender,Rsk_Cd,Net_Asset,Monthly_Income,Monthly_Expend,Pension,Enterprise_Ann,surplus。"
+        "allocation_preference可取：max_return,min_risk。"
+        "product可取：现金理财,定期存款,短债类产品,固收+产品,权益类产品,年金险。"
+        "action_type可取：购买,收藏,浏览。"
+        f"问题：{q}"
+    )
+    ans = call_one_api(prompt, max_tokens=220)
+    if not ans:
+        return None
+    try:
+        start = ans.find("{")
+        end = ans.rfind("}")
+        if start < 0 or end <= start:
+            return None
+        data = json.loads(ans[start : end + 1])
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def apply_parsed_views(user_id, parsed):
+    global LAST_USER_ID
+    if user_id:
+        LAST_USER_ID = user_id
+    if not user_id or parsed.get("is_hypothesis"):
+        return
+    view = SESSION_VIEWS.setdefault(user_id, {})
+    pref = parsed.get("allocation_preference")
+    if pref in ("max_return", "min_risk"):
+        view["allocation"] = pref
+    if parsed.get("life_expectancy"):
+        try:
+            view["life_expectancy"] = int(parsed["life_expectancy"])
+        except Exception:
+            pass
+    if parsed.get("goal"):
+        view["goal"] = str(parsed["goal"])
+
+
+def dispatch_parsed(parsed, q):
+    if not parsed:
+        return None
+    intent = str(parsed.get("intent") or "unknown")
+    user_id = str(parsed.get("user_id") or extract_user_id(q) or LAST_USER_ID or "").upper()
+    if not re.fullmatch(r"V\d{6}", user_id or ""):
+        user_id = None
+    if intent == "longevity_product":
+        return "年金险"
+    cus = get_customer(user_id) if user_id else None
+    apply_parsed_views(user_id, parsed)
+    if not cus:
+        return None
+    if intent == "age":
+        return f"{int(cus['Age'])}岁"
+    if intent == "field":
+        field = parsed.get("field")
+        if field == "surplus":
+            return yuan(num(cus["Monthly_Income"]) - num(cus["Monthly_Expend"]))
+        if field in ("Gender", "Rsk_Cd"):
+            return str(cus[field])
+        if field in ("Net_Asset", "Monthly_Income", "Monthly_Expend", "Pension", "Enterprise_Ann"):
+            return yuan(num(cus[field]))
+    if intent == "behavior_preference":
+        return preferred_product(user_id) or "现金理财"
+    if intent == "behavior_count":
+        product = parsed.get("product")
+        action = parsed.get("action_type")
+        act_filter = ""
+        if action == "购买":
+            act_filter = "AND action_typ='购买'"
+        elif action == "收藏":
+            act_filter = "AND action_typ='收藏'"
+        elif action == "浏览":
+            act_filter = "AND action_typ IN ('浏览详情','浏览持仓')"
+        if product:
+            return f"{product_count(user_id, product, act_filter)}次"
+        return f"{product_count(user_id, None, act_filter)}次"
+    if intent == "retirement_time":
+        return fmt_year_month(months_to_retirement(cus))
+    if intent == "retirement_age":
+        return fmt_age_month(retirement_age_months(cus["Age"], cus["Gender"]))
+    if intent == "retirement_expense":
+        return yuan(retirement_monthly_expense(cus))
+    if intent == "required_saving":
+        life = parsed.get("life_expectancy")
+        try:
+            life = int(life) if life else DEFAULT_LIFE_EXPECTANCY
+        except Exception:
+            life = DEFAULT_LIFE_EXPECTANCY
+        inf_rate = parsed.get("inflation_rate")
+        after = parsed.get("inflation_after_years")
+        try:
+            inf_rate = float(inf_rate) if inf_rate is not None else None
+            if inf_rate and inf_rate > 1:
+                inf_rate /= 100
+            after = int(after) if after is not None else None
+        except Exception:
+            inf_rate, after = None, None
+        if inf_rate is not None and after is not None:
+            return yuan(required_saving(cus, pre_inflation=DEFAULT_INFLATION, post_inflation=inf_rate, change_after_years=after, later_inflation=inf_rate))
+        return yuan(required_saving(cus, life_expectancy=life))
+    if intent == "available_saving":
+        return yuan(available_saving(cus))
+    if intent == "goal_adjustment":
+        return answer_goal_adjustment_detail(cus) if parsed.get("need_detail") else answer_goal_adjustment(cus)
+    if intent == "max_return_allocation":
+        p = max_return_product(cus)
+        return f"{p['name']}配置100%"
+    if intent == "min_risk_allocation":
+        return min_risk_allocation(cus)
+    if intent == "report":
+        return answer_report(user_id, cus, q)
+    if intent == "kyc":
+        return answer_kyc(user_id, cus)
+    if intent == "readiness":
+        return answer_readiness(cus)
+    if intent == "risk_analysis":
+        return answer_risk_analysis(cus)
+    return None
+
+
+def rint(x):
+    return int(math.floor(float(x) + 0.5))
+
+
+def yuan(x):
+    return f"{rint(x)}元"
+
+
+def num(x, default=0.0):
+    if x is None:
+        return default
+    return float(x)
+
+
+def extract_user_id(q):
+    m = re.search(r"V\d{6}", q, re.I)
+    return m.group(0).upper() if m else None
+
+
+def extract_percent(q, default=None):
+    m = re.search(r"(\d+(?:\.\d+)?)\s*%", q)
+    return float(m.group(1)) / 100 if m else default
+
+
+def extract_year_after(q):
+    m = re.search(r"(\d+)\s*年后", q)
+    return int(m.group(1)) if m else None
+
+
+def extract_age_value(q, default=None):
+    m = re.search(r"(\d+)\s*岁", q)
+    return int(m.group(1)) if m else default
+
+
+def fmt_money_field(x):
+    return "无" if rint(num(x)) == 0 else yuan(num(x))
+
+
+def is_hypothesis(q):
+    return any(w in q for w in ("如果", "假如", "假设", "若", "倘若"))
+
+
+def extract_views(q):
+    view = {}
+    if is_hypothesis(q):
+        return view
+    if "消费水平不下降" in q or "维持消费水平" in q:
+        view["goal"] = "退休后维持当前消费水平不下降"
+    if "最小化风险波动" in q or "风险波动" in q:
+        view["allocation"] = "min_risk"
+    elif "收益最大化" in q or "投资收益最大化" in q:
+        view["allocation"] = "max_return"
+    if "税务" in q or "税延" in q:
+        view["tax"] = "关注税务规划"
+    if "流动性" in q or "灵活申赎" in q or "现金" in q:
+        view["liquidity"] = "关注流动性"
+    if "长寿" in q or "寿命" in q:
+        view["longevity"] = "关注长寿风险"
+    if "稳健" in q or "保守" in q or "安全" in q:
+        view["style"] = "稳健"
+    if "预期寿命" in q or "人均寿命" in q:
+        life = extract_age_value(q)
+        if life:
+            view["life_expectancy"] = life
+    return view
+
+
+def update_session_views(user_id, q):
+    global LAST_USER_ID
+    if user_id:
+        LAST_USER_ID = user_id
+    if not user_id or is_hypothesis(q):
+        return
+    current = SESSION_VIEWS.setdefault(user_id, {})
+    current.update(extract_views(q))
+
+
+def get_customer(user_id):
+    return query_one(
+        f"""SELECT User_ID, Age, Gender, Rsk_Cd, Net_Asset, Monthly_Income,
+                   Monthly_Expend, Pension, Enterprise_Ann
+            FROM {BASE}
+            WHERE User_ID=%s""",
+        (user_id,),
+    )
+
+
+def risk_num(rsk):
+    m = re.search(r"\d", str(rsk or "1"))
+    return int(m.group(0)) if m else 1
+
+
+def product_case():
+    return (
+        "CASE "
+        "WHEN rsk_lvl IN ('R4','R5') AND prod_typ='基金' THEN '权益类产品' "
+        "WHEN rsk_lvl='R2' AND prod_typ IN ('基金','理财') THEN '短债类产品' "
+        "WHEN rsk_lvl='R3' AND prod_typ IN ('基金','理财') THEN '固收+产品' "
+        "WHEN prod_sub_typ='一般性' AND prod_typ='存款' THEN '定期存款' "
+        "WHEN prod_sub_typ='现金' THEN '现金理财' "
+        "WHEN prod_sub_typ IN ('税延养老年金','养老年金') THEN '年金险' "
+        "ELSE '其他' END"
+    )
+
+
+def action_filter_from_question(q):
+    if "购买" in q or "买入" in q:
+        return "AND action_typ='购买'"
+    if "收藏" in q:
+        return "AND action_typ='收藏'"
+    if "浏览" in q:
+        return "AND action_typ IN ('浏览详情','浏览持仓')"
+    return ""
+
+
+def retirement_delay_months(age, gender):
+    base_age = 60 if "男" in str(gender) else 55
+    birth_year = CURRENT_YEAR - int(age)
+    old_retire_year = birth_year + base_age
+    months_from_policy = (old_retire_year - 2025) * 12 + (CURRENT_MONTH - 1)
+    delay = max(0, math.ceil(months_from_policy / 4))
+    return min(36, delay)
+
+
+def retirement_age_months(age, gender):
+    base_age = 60 if "男" in str(gender) else 55
+    return base_age * 12 + retirement_delay_months(age, gender)
+
+
+def months_to_retirement(cus):
+    return max(0, retirement_age_months(cus["Age"], cus["Gender"]) - int(cus["Age"]) * 12)
+
+
+def fmt_year_month(months):
+    y, m = divmod(int(months), 12)
+    if m == 0:
+        return f"{y}年"
+    if y == 0:
+        return f"{m}个月"
+    return f"{y}年{m}个月"
+
+
+def fmt_age_month(total_months):
+    y, m = divmod(int(total_months), 12)
+    if m == 0:
+        return f"{y}岁"
+    return f"{y}岁{m}个月"
+
+
+def fv_lump(amount, annual_ret, months):
+    return amount * (1 + annual_ret / 12) ** months
+
+
+def fv_annuity(monthly, annual_ret, months):
+    r = annual_ret / 12
+    if abs(r) < 1e-12:
+        return monthly * months
+    return monthly * (((1 + r) ** months - 1) / r)
+
+
+def available_saving(cus, annual_ret=DEFAULT_RETURN):
+    months = months_to_retirement(cus)
+    surplus = num(cus["Monthly_Income"]) - num(cus["Monthly_Expend"])
+    return fv_lump(num(cus["Net_Asset"]), annual_ret, months) + fv_annuity(surplus, annual_ret, months)
+
+
+def retirement_monthly_expense(cus, pre_inflation=DEFAULT_INFLATION, change_after_years=None, later_inflation=None):
+    months = months_to_retirement(cus)
+    exp = num(cus["Monthly_Expend"])
+    if change_after_years is not None and later_inflation is not None and months > change_after_years * 12:
+        first = change_after_years * 12
+        second = months - first
+        return exp * (1 + pre_inflation / 12) ** first * (1 + later_inflation / 12) ** second
+    return exp * (1 + pre_inflation / 12) ** months
+
+
+def sum_geo(q, n):
+    if n <= 0:
+        return 0.0
+    if abs(q - 1) < 1e-12:
+        return float(n)
+    return (q ** n - 1) / (q - 1)
+
+
+def required_saving(
+    cus,
+    life_expectancy=DEFAULT_LIFE_EXPECTANCY,
+    pre_inflation=DEFAULT_INFLATION,
+    post_inflation=DEFAULT_INFLATION,
+    annual_ret=DEFAULT_RETURN,
+    change_after_years=None,
+    later_inflation=None,
+):
+    retire_age_months = retirement_age_months(cus["Age"], cus["Gender"])
+    spend_months = max(0, life_expectancy * 12 - retire_age_months)
+    exp_raw = retirement_monthly_expense(cus, pre_inflation, change_after_years, later_inflation)
+    exp = rint(exp_raw) if change_after_years is None else exp_raw
+    living_factor = sum_geo((1 + post_inflation / 12) / (1 + annual_ret / 12), spend_months)
+    pension_factor = sum_geo(1 / (1 + post_inflation / 12), spend_months)
+    living_need = exp * living_factor
+    pension_pv = num(cus["Pension"]) * pension_factor
+    enterprise = num(cus.get("Enterprise_Ann"))
+    return max(0.0, living_need - pension_pv - enterprise)
+
+
+def required_breakdown(
+    cus,
+    life_expectancy=DEFAULT_LIFE_EXPECTANCY,
+    pre_inflation=DEFAULT_INFLATION,
+    post_inflation=DEFAULT_INFLATION,
+    annual_ret=DEFAULT_RETURN,
+    change_after_years=None,
+    later_inflation=None,
+):
+    retire_age_months = retirement_age_months(cus["Age"], cus["Gender"])
+    spend_months = max(0, life_expectancy * 12 - retire_age_months)
+    exp_raw = retirement_monthly_expense(cus, pre_inflation, change_after_years, later_inflation)
+    exp = rint(exp_raw) if change_after_years is None else exp_raw
+    living_factor = sum_geo((1 + post_inflation / 12) / (1 + annual_ret / 12), spend_months)
+    pension_factor = sum_geo(1 / (1 + post_inflation / 12), spend_months)
+    living_need = exp * living_factor
+    pension_pv = num(cus["Pension"]) * pension_factor
+    enterprise = num(cus.get("Enterprise_Ann"))
+    gap = max(0.0, living_need - pension_pv - enterprise)
+    return living_need, pension_pv, enterprise, gap
+
+
+def preferred_product(user_id, only_purchase=False):
+    act_filter = "AND action_typ='购买'" if only_purchase else ""
+    return preferred_product_with_filter(user_id, act_filter)
+
+
+def preferred_product_with_filter(user_id, act_filter=""):
+    pc = product_case()
+    row = query_one(
+        f"""SELECT product, COUNT(*) AS cnt
+            FROM (
+                SELECT {pc} AS product
+                FROM {ACTION}
+                WHERE user_id=%s AND prod_typ NOT IN ('非财富') {act_filter}
+            ) t
+            WHERE product<>'其他'
+            GROUP BY product
+            ORDER BY cnt DESC, product
+            LIMIT 1""",
+        (user_id,),
+    )
+    return row["product"] if row else None
+
+
+def product_count(user_id, product=None, act_filter=""):
+    pc = product_case()
+    where_product = "AND product=%s" if product else ""
+    params = [user_id]
+    if product:
+        params.append(product)
+    row = query_one(
+        f"""SELECT COUNT(*) AS cnt
+            FROM (
+                SELECT {pc} AS product
+                FROM {ACTION}
+                WHERE user_id=%s AND prod_typ NOT IN ('非财富') {act_filter}
+            ) t
+            WHERE product<>'其他' {where_product}""",
+        tuple(params),
+    )
+    return int(row["cnt"]) if row else 0
+
+
+def product_behavior_count(user_id, product):
+    return product_count(user_id, product)
+
+
+def allowed_products(cus):
+    rn = risk_num(cus["Rsk_Cd"])
+    return [p for p in PRODUCTS if p["risk"] <= rn]
+
+
+def max_return_product(cus):
+    return max(allowed_products(cus), key=lambda p: (p["ret"], -p["risk"]))
+
+
+def min_risk_allocation(cus):
+    need = required_saving(cus)
+    candidates = []
+    for p in allowed_products(cus):
+        fv = available_saving(cus, p["ret"])
+        if fv >= need:
+            candidates.append((p["risk"], p["ret"], p, fv))
+    if not candidates:
+        p = max_return_product(cus)
+        return f"{p['name']}配置100%"
+    _, _, main, full_fv = sorted(candidates, key=lambda x: (x[0], x[1]))[0]
+    main_pct = int(math.ceil(need / full_fv * 100 - 1e-12))
+    rest = max(0, 100 - main_pct)
+    cash = min(10, rest)
+    annuity = rest - cash
+    parts = [f"{main['name']}配置{main_pct}%"]
+    if cash:
+        parts.append(f"现金理财{cash}%")
+    if annuity:
+        parts.append(f"年金险{annuity}%")
+    return "；".join(parts)
+
+
+def answer_aggregate(q):
+    if "平均年龄" in q and "权益类产品" in q:
+        m = re.search(r"(\d+)\s*次", q)
+        min_cnt = int(m.group(1)) if m else 2
+        row = query_one(
+            f"""WITH T AS (
+                    SELECT user_id, COUNT(*) AS view_cnt
+                    FROM {ACTION}
+                    WHERE action_typ IN ('浏览详情','浏览持仓')
+                      AND prod_typ='基金'
+                      AND rsk_lvl IN ('R4','R5')
+                    GROUP BY user_id
+                    HAVING view_cnt >= %s
+                )
+                SELECT AVG(b.Age) AS avg_age
+                FROM T INNER JOIN {BASE} b ON b.User_ID=T.user_id""",
+            (min_cnt,),
+        )
+        return f"{rint(num(row['avg_age']))}岁"
+
+    if "年龄" in q and ("多少客户" in q or "有多少" in q):
+        m = re.search(r"年龄在\s*(\d+)\s*岁?(及以上|以上|及以下|以下)?", q)
+        if not m:
+            m = re.search(r"(\d+)\s*岁?(及以上|以上|及以下|以下)", q)
+        if not m:
+            m = re.search(r"(大于等于|不低于|至少|超过|小于等于|不超过|低于)\s*(\d+)\s*岁?", q)
+            if m:
+                word, age_text = m.group(1), m.group(2)
+                age = int(age_text)
+                if word in ("大于等于", "不低于", "至少"):
+                    op = ">="
+                elif word == "超过":
+                    op = ">"
+                elif word in ("小于等于", "不超过"):
+                    op = "<="
+                else:
+                    op = "<"
+                cnt = scalar(f"SELECT COUNT(*) AS cnt FROM {BASE} WHERE Age {op} %s", (age,))
+                return f"{int(cnt)}个"
+        if m:
+            age = int(m.group(1))
+            word = m.group(2) or "及以上"
+            if "以下" in word:
+                op = "<=" if "及" in word else "<"
+            else:
+                op = ">=" if "及" in word else ">"
+            cnt = scalar(f"SELECT COUNT(*) AS cnt FROM {BASE} WHERE Age {op} %s", (age,))
+            return f"{int(cnt)}个"
+
+    m = re.search(r"(R[1-5])\s*(风险)?客户.*(多少|几)", q, re.I)
+    if m:
+        rsk = m.group(1).upper()
+        cnt = scalar(f"SELECT COUNT(*) AS cnt FROM {BASE} WHERE Rsk_Cd=%s", (rsk,))
+        return f"{int(cnt)}个"
+
+    metric_map = [
+        (("净资产", "资产"), "Net_Asset", "元"),
+        (("月收入", "收入"), "Monthly_Income", "元"),
+        (("月支出", "支出"), "Monthly_Expend", "元"),
+        (("退休金", "养老金"), "Pension", "元"),
+        (("企业年金",), "Enterprise_Ann", "元"),
+    ]
+    for keys, col, unit in metric_map:
+        if any(k in q for k in keys):
+            if "平均" in q:
+                v = scalar(f"SELECT AVG({col}) AS v FROM {BASE}")
+                return yuan(num(v)) if unit == "元" else str(v)
+            m = re.search(r"(超过|大于|高于|不低于|至少|大于等于|低于|小于|不超过|小于等于)\s*(\d+(?:\.\d+)?)", q)
+            if ("多少客户" in q or "有多少" in q or "几个" in q) and m:
+                word, val = m.group(1), float(m.group(2))
+                if word in ("超过", "大于", "高于"):
+                    op = ">"
+                elif word in ("不低于", "至少", "大于等于"):
+                    op = ">="
+                elif word in ("不超过", "小于等于"):
+                    op = "<="
+                else:
+                    op = "<"
+                cnt = scalar(f"SELECT COUNT(*) AS cnt FROM {BASE} WHERE {col} {op} %s", (val,))
+                return f"{int(cnt)}个"
+
+    if "月结余" in q or "每月结余" in q or "结余" in q:
+        expr = "(Monthly_Income-Monthly_Expend)"
+        if "平均" in q:
+            v = scalar(f"SELECT AVG({expr}) AS v FROM {BASE}")
+            return yuan(num(v))
+        m = re.search(r"(超过|大于|高于|不低于|至少|大于等于|低于|小于|不超过|小于等于)\s*(\d+(?:\.\d+)?)", q)
+        if ("多少客户" in q or "有多少" in q or "几个" in q) and m:
+            word, val = m.group(1), float(m.group(2))
+            if word in ("超过", "大于", "高于"):
+                op = ">"
+            elif word in ("不低于", "至少", "大于等于"):
+                op = ">="
+            elif word in ("不超过", "小于等于"):
+                op = "<="
+            else:
+                op = "<"
+            cnt = scalar(f"SELECT COUNT(*) AS cnt FROM {BASE} WHERE {expr} {op} %s", (val,))
+            return f"{int(cnt)}个"
+    return None
+
+
+def answer_field(q, cus):
+    if ("年龄" in q or "多大" in q) and "多少客户" not in q and "平均年龄" not in q:
+        return f"{int(cus['Age'])}岁"
+    if "结余" in q:
+        return yuan(num(cus["Monthly_Income"]) - num(cus["Monthly_Expend"]))
+
+    fields = [
+        ("风险评级", "Rsk_Cd", ""),
+        ("风险等级", "Rsk_Cd", ""),
+        ("风险承受能力", "Rsk_Cd", ""),
+        ("风险", "Rsk_Cd", ""),
+        ("净资产", "Net_Asset", "元"),
+        ("资产", "Net_Asset", "元"),
+        ("月收入", "Monthly_Income", "元"),
+        ("每月收入", "Monthly_Income", "元"),
+        ("收入", "Monthly_Income", "元"),
+        ("月支出", "Monthly_Expend", "元"),
+        ("每月支出", "Monthly_Expend", "元"),
+        ("支出", "Monthly_Expend", "元"),
+        ("退休金", "Pension", "元"),
+        ("养老金", "Pension", "元"),
+        ("社保", "Pension", "元"),
+        ("企业年金", "Enterprise_Ann", "元"),
+        ("性别", "Gender", ""),
+    ]
+    for key, col, unit in fields:
+        if key in q:
+            val = cus[col]
+            return yuan(num(val)) if unit == "元" else str(val)
+    return None
+
+
+def answer_goal_adjustment(cus):
+    need = required_saving(cus)
+    base_fv = available_saving(cus, DEFAULT_RETURN)
+    if base_fv >= need:
+        return "能达成目标"
+    for p in sorted(allowed_products(cus), key=lambda x: (x["ret"], x["risk"])):
+        if p["name"] == "定期存款":
+            continue
+        if available_saving(cus, p["ret"]) >= need:
+            return f"不能，需要改为投资{p['name']}"
+    p = max_return_product(cus)
+    return f"不能，建议提高每月结余并配置{p['name']}"
+
+
+def answer_goal_adjustment_detail(cus):
+    need = required_saving(cus)
+    base_fv = available_saving(cus, DEFAULT_RETURN)
+    if base_fv >= need:
+        return f"能达成目标。按定期存款2%测算，退休时可积累{yuan(base_fv)}，高于最低需积攒{yuan(need)}。"
+    gap = need - base_fv
+    for p in sorted(allowed_products(cus), key=lambda x: (x["ret"], x["risk"])):
+        if p["name"] == "定期存款":
+            continue
+        fv = available_saving(cus, p["ret"])
+        if fv >= need:
+            return f"不能。按定期存款2%测算，退休时可积累{yuan(base_fv)}，低于最低需积攒{yuan(need)}，缺口{yuan(gap)}；在{cus['Rsk_Cd']}风险范围内，{p['name']}可覆盖缺口，建议改为投资{p['name']}。"
+    p = max_return_product(cus)
+    return f"不能。按定期存款2%测算缺口{yuan(gap)}，建议提高每月结余并配置{p['name']}。"
+
+
+def customer_stage(cus):
+    age = int(cus["Age"])
+    if age < 35:
+        return "积累期"
+    if age < 50:
+        return "成长期"
+    if months_to_retirement(cus) > 0:
+        return "临近退休期"
+    return "退休期"
+
+
+def answer_kyc(user_id, cus):
+    surplus = num(cus["Monthly_Income"]) - num(cus["Monthly_Expend"])
+    saving_rate = 0 if num(cus["Monthly_Income"]) == 0 else surplus / num(cus["Monthly_Income"]) * 100
+    cover_months = 0 if num(cus["Monthly_Expend"]) == 0 else num(cus["Net_Asset"]) / num(cus["Monthly_Expend"])
+    return (
+        f"客户{user_id}：{int(cus['Age'])}岁，{cus['Gender']}，{customer_stage(cus)}，风险评级{cus['Rsk_Cd']}；"
+        f"净资产{yuan(num(cus['Net_Asset']))}，月收入{yuan(num(cus['Monthly_Income']))}，月支出{yuan(num(cus['Monthly_Expend']))}，"
+        f"月结余{yuan(surplus)}，储蓄率{rint(saving_rate)}%，资产可覆盖约{rint(cover_months)}个月支出；"
+        f"养老金{yuan(num(cus['Pension']))}/月，企业年金{fmt_money_field(cus.get('Enterprise_Ann'))}。"
+    )
+
+
+def answer_readiness(cus):
+    need = required_saving(cus)
+    avail = available_saving(cus)
+    gap = max(0.0, need - avail)
+    if avail >= need:
+        return f"养老准备基本充分，退休时可积累{yuan(avail)}，高于养老金缺口{yuan(need)}。"
+    return f"养老准备不足，退休时可积累{yuan(avail)}，养老金缺口{yuan(need)}，仍差{yuan(gap)}。"
+
+
+def answer_risk_analysis(cus):
+    need = required_saving(cus)
+    avail = available_saving(cus)
+    risks = []
+    if avail < need:
+        risks.append("养老金缺口风险")
+    if num(cus["Monthly_Income"]) <= num(cus["Monthly_Expend"]):
+        risks.append("收支不平衡风险")
+    if risk_num(cus["Rsk_Cd"]) <= 2:
+        risks.append("长期收益不足风险")
+    risks.extend(["通胀风险", "长寿风险"])
+    return "主要风险：" + "、".join(dict.fromkeys(risks)) + "。"
+
+
+def answer_report(user_id, cus, q=""):
+    views = dict(SESSION_VIEWS.get(user_id, {}))
+    views.update(extract_views(q))
+    life_expectancy = int(views.get("life_expectancy", DEFAULT_LIFE_EXPECTANCY))
+    retire_months = months_to_retirement(cus)
+    retire_age = fmt_age_month(retirement_age_months(cus["Age"], cus["Gender"]))
+    retire_exp = retirement_monthly_expense(cus)
+    living_need, pension_pv, enterprise, need = required_breakdown(cus, life_expectancy=life_expectancy)
+    avail = available_saving(cus)
+    gap = max(0.0, need - avail)
+    pref = preferred_product(user_id) or "现金理财"
+    pref_cnt = product_behavior_count(user_id, pref)
+    alloc = max_return_product(cus)["name"] + "配置100%" if views.get("allocation") == "max_return" else min_risk_allocation(cus)
+    goal = views.get("goal", "退休后维持当前消费水平不下降")
+    concerns = []
+    for k in ("liquidity", "tax", "longevity", "style"):
+        if views.get(k):
+            concerns.append(views[k])
+    if views.get("allocation") == "max_return":
+        concerns.append("追求收益最大化")
+    elif views.get("allocation") == "min_risk":
+        concerns.append("最小化风险波动")
+    concern_text = "；".join(dict.fromkeys(concerns)) if concerns else "消费水平不下降、风险可控、定期检视"
+    readiness = "可覆盖" if avail >= need else f"仍有{yuan(gap)}缺口"
+    surplus = num(cus["Monthly_Income"]) - num(cus["Monthly_Expend"])
+    saving_rate = 0 if num(cus["Monthly_Income"]) == 0 else surplus / num(cus["Monthly_Income"]) * 100
+    return (
+        f"1.基本情况：客户{user_id}，{int(cus['Age'])}岁，{cus['Gender']}，{customer_stage(cus)}，风险评级{cus['Rsk_Cd']}；"
+        f"净资产{yuan(num(cus['Net_Asset']))}，月收入{yuan(num(cus['Monthly_Income']))}，月支出{yuan(num(cus['Monthly_Expend']))}，"
+        f"月结余{yuan(surplus)}，储蓄率{rint(saving_rate)}%；养老金{yuan(num(cus['Pension']))}/月，企业年金{fmt_money_field(cus.get('Enterprise_Ann'))}。\n"
+        f"2.基本假设：当前日期2025-03-31，通胀率2%，默认回报率2%，预期寿命{life_expectancy}岁；退休年龄{retire_age}，距退休{fmt_year_month(retire_months)}。\n"
+        f"3.养老目标：{goal}，退休时每月支出约{yuan(retire_exp)}；前序关注点：{concern_text}。\n"
+        f"4.退休后财富需求测算：退休后总需求{yuan(living_need)}，养老金现值{yuan(pension_pv)}，企业年金{yuan(enterprise)}，最低需积攒{yuan(need)}；默认可积累{yuan(avail)}，{readiness}。\n"
+        f"5.产品偏好：根据行为记录，客户偏好{pref}{f'，相关行为{pref_cnt}次' if pref_cnt else ''}，需结合风险评级和养老目标配置。\n"
+        f"6.资产配置方式与具体方案：建议采用{'收益最大化' if views.get('allocation') == 'max_return' else '最小化风险波动'}方案，{alloc}；现金理财用于收支平衡，年金险对冲长寿风险，固收+/短债用于稳健长期投资，税延养老年金可用于税务规划。\n"
+        f"7.其他建议：每年至少检视一次收入支出、风险评级、通胀、寿命预期和养老目标；若缺口扩大，应提高结余率或调整配置。综合看，当前规划以覆盖养老金缺口和控制风险为核心。"
+    )
+
+
+def run(inf):
+    q = (inf or "").strip().replace(" ", "").replace("\u3000", "")
+    if not q:
+        return ""
+    try:
+        load_session_state()
+        agg = answer_aggregate(q)
+        if agg is not None:
+            return agg
+
+        user_id = extract_user_id(q) or LAST_USER_ID
+
+        asks_longevity_product = (
+            ("配置" in q or "产品" in q or "增加什么" in q)
+            and ("寿命" in q or "人均寿命" in q)
+            and ("延长" in q or "增加" in q or "90岁" in q)
+            and not any(w in q for w in ("多少钱", "积攒", "缺口", "现值", "支出"))
+        )
+        if asks_longevity_product:
+            return "年金险"
+
+        cus = get_customer(user_id) if user_id else None
+        update_session_views(user_id, q)
+        save_session_state()
+
+        if "未来一个星期" in q and "最可能购买" in q and user_id:
+            return preferred_product(user_id, only_purchase=True) or preferred_product(user_id) or "现金理财"
+
+        if not cus:
+            ans = dispatch_parsed(llm_parse_question(q), q)
+            return ans or "暂无法回答"
+
+        if "建议书" in q or ("养老规划" in q and "生成" in q):
+            return answer_report(user_id, cus, q)
+
+        if "KYC" in q.upper() or "客户画像" in q or "财务状况" in q or "收支是否健康" in q:
+            return answer_kyc(user_id, cus)
+
+        if "养老准备" in q or "准备是否充分" in q or "是否充分" in q or "能否覆盖" in q:
+            return answer_readiness(cus)
+
+        if "主要风险" in q or "风险分析" in q or "有哪些风险" in q:
+            return answer_risk_analysis(cus)
+
+        if "收益最大化" in q or "投资收益最大化" in q:
+            p = max_return_product(cus)
+            return f"{p['name']}配置100%"
+
+        if "最小化风险波动" in q or "风险波动" in q:
+            return min_risk_allocation(cus)
+
+        field = answer_field(q, cus)
+        if field is not None:
+            return field
+
+        if "行为最多" in q or "最多" in q and "产品" in q or ("偏好" in q and "产品" in q):
+            act_filter = action_filter_from_question(q)
+            return preferred_product_with_filter(user_id, act_filter) or preferred_product(user_id) or "现金理财"
+
+        product_names = [p["name"] for p in PRODUCTS]
+        matched_product = next((p for p in product_names if p in q), None)
+        if matched_product and ("多少次" in q or "几次" in q or "行为" in q or "浏览" in q or "购买" in q or "收藏" in q):
+            return f"{product_count(user_id, matched_product, action_filter_from_question(q))}次"
+
+        if ("总共" in q or "一共" in q) and ("行为" in q or "记录" in q):
+            return f"{product_count(user_id)}次"
+
+        if "退休年龄" in q or ("多少岁" in q and "退休" in q):
+            return fmt_age_month(retirement_age_months(cus["Age"], cus["Gender"]))
+
+        if "距离退休" in q or ("还有多久" in q and "退休" in q):
+            return fmt_year_month(months_to_retirement(cus))
+
+        if "退休时" in q and ("每月需要支出" in q or "每月支出" in q or "支出多少钱" in q):
+            return yuan(retirement_monthly_expense(cus))
+
+        if "退休后预计总需求" in q or "退休后总需求" in q or "退休后生活费" in q:
+            living_need, _, _, _ = required_breakdown(cus)
+            return yuan(living_need)
+
+        if "养老金现值" in q or "退休金现值" in q:
+            _, pension_pv, _, _ = required_breakdown(cus)
+            return yuan(pension_pv)
+
+        if "最低需要积攒" in q or "最低需积攒" in q or "养老金缺口" in q or "资金缺口" in q:
+            yrs = extract_year_after(q)
+            inf_rate = extract_percent(q, DEFAULT_INFLATION)
+            if yrs is not None and inf_rate is not None and ("提升" in q or "变为" in q or "维持" in q):
+                return yuan(
+                    required_saving(
+                        cus,
+                        pre_inflation=DEFAULT_INFLATION,
+                        post_inflation=inf_rate,
+                        change_after_years=yrs,
+                        later_inflation=inf_rate,
+                    )
+                )
+            life = extract_age_value(q, DEFAULT_LIFE_EXPECTANCY) if "寿命" in q else DEFAULT_LIFE_EXPECTANCY
+            return yuan(required_saving(cus, life_expectancy=life))
+
+        if "可以积攒" in q or "能积攒" in q or "可积累" in q or "攒下" in q or "积累多少钱" in q:
+            return yuan(available_saving(cus))
+
+        goal_words = ("能否达成", "能不能达成", "是否达成", "能否实现", "能不能实现", "是否可以达标", "能否达标", "能不能达标", "如何调整", "怎么调整", "不足怎么办", "不能达成")
+        deposit_words = ("全部投资定期存款", "全投定期", "只买定期", "默认投资方案", "全部投资")
+        if any(w in q for w in goal_words) or (any(w in q for w in deposit_words) and any(w in q for w in ("达成", "达标", "实现", "调整"))):
+            if any(w in q for w in ("为什么", "原因", "解释", "测算过程", "详细")):
+                return answer_goal_adjustment_detail(cus)
+            return answer_goal_adjustment(cus)
+
+        ans = dispatch_parsed(llm_parse_question(q), q)
+        return ans or "暂无法回答"
+    except Exception:
+        return "暂无法回答"
+
+
+if __name__ == "__main__":
+    question = sys.argv[1] if len(sys.argv) > 1 else ""
+    sys.stdout.write(run(question))
+

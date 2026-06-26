@@ -1,0 +1,28 @@
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Local runtime state
+task2/task2_session_state.json
+task2/*.tmp
+
+# Data and generated submissions
+data/
+submit/
+task1/submit/
+task2/submit/
+prediction.csv
+*.csv
+*.xlsx
+*.zip
+
+# Local dependency bundles
+wheelhouse/
+packages/
+packages_v*/
+offline_env/
+
+# Secrets / environment
+.env
+*.env
+
